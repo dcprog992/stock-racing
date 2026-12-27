@@ -8,6 +8,8 @@ public sealed class MobileSteeringWheel:MonoBehaviour,IPointerDownHandler,IPoint
     public bool Held=>pointer.HasValue;
     private int? pointer;
     private float previousAngle;
+    private float originX, originRotation, travel;
+    private bool slide;
     private bool validAngle;
     private RectTransform rim;
     public void Initialize(RectTransform visual){rim=visual;Apply();}
@@ -15,6 +17,21 @@ public sealed class MobileSteeringWheel:MonoBehaviour,IPointerDownHandler,IPoint
     {
         if(MobileControls.Editing || pointer.HasValue)return;
         pointer=e.pointerId;e.useDragThreshold=false;
+        slide = DrivingSettings.AnalogWheel;
+        if (slide)
+        {
+            var rect = (RectTransform)transform;
+            if (!RectTransformUtility.ScreenPointToLocalPointInRectangle(rect, e.position, e.pressEventCamera, out var local))
+            {
+                ResetWheel();
+                return;
+            }
+            originX = local.x;
+            originRotation = Rotation;
+            float fraction = .025f + .66f * Mathf.Pow(1f - DrivingSettings.SlideSensitivity, 1.55f);
+            travel = Mathf.Max(1f, rect.rect.width * fraction);
+            return;
+        }
         validAngle=Angle(e,out previousAngle);
         // Keep the current wheel rotation; no snap to the finger's absolute angle.
     }
@@ -22,6 +39,15 @@ public sealed class MobileSteeringWheel:MonoBehaviour,IPointerDownHandler,IPoint
     public void OnDrag(PointerEventData e)
     {
         if(MobileControls.Editing || pointer!=e.pointerId)return;
+        if (slide)
+        {
+            if (!RectTransformUtility.ScreenPointToLocalPointInRectangle((RectTransform)transform,
+                e.position, e.pressEventCamera, out var local)) return;
+            float turn = originRotation - (local.x - originX) * MaxRotation / travel;
+            Rotation = Mathf.Clamp(turn, -MaxRotation, MaxRotation);
+            Apply();
+            return;
+        }
         if(!Angle(e,out float current)){validAngle=false;return;}
         if(validAngle)Rotation=Mathf.Clamp(Rotation+Mathf.DeltaAngle(previousAngle,current),-MaxRotation,MaxRotation);
         previousAngle=current;validAngle=true;Apply();
@@ -39,7 +65,8 @@ public sealed class MobileSteeringWheel:MonoBehaviour,IPointerDownHandler,IPoint
     void Update()
     {
         if(MobileControls.Editing){ResetWheel();return;}
-        if(!pointer.HasValue)Rotation=Mathf.MoveTowards(Rotation,0,360f*Time.unscaledDeltaTime);
+        if (!pointer.HasValue)
+            Rotation = Mathf.MoveTowards(Rotation, 0, (slide ? 900f : 360f) * Time.unscaledDeltaTime);
         Apply();
     }
     void Apply(){if(rim)rim.localRotation=Quaternion.Euler(0,0,Rotation);MobileDriveInput.WheelAxis=-Rotation/MaxRotation;}

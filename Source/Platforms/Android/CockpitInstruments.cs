@@ -4,6 +4,7 @@ using UnityEngine.UI;
 public sealed class CockpitInstruments : MonoBehaviour
 {
     private CameraFollow chase;
+    private SR01Rig rig;
     private CarController car;
     private GameObject instruments;
     private Camera rearCamera;
@@ -18,8 +19,12 @@ public sealed class CockpitInstruments : MonoBehaviour
     {
         chase = cameraFollow;
         car = controller;
+        rig = car.GetComponentInChildren<SR01Rig>();
         instruments = new GameObject("Instruments inside the Mustang");
         instruments.transform.SetParent(car.transform, false);
+        bool priora=car.GetComponent<PrioraCluster>();
+        if (rig) instruments.name="SR-01 instruments";
+        if (priora) instruments.name="Priora instruments";
         CreateMirror();
         CreateDisplay();
         instruments.SetActive(false);
@@ -30,6 +35,7 @@ public sealed class CockpitInstruments : MonoBehaviour
         if (instruments == null) return;
         bool visible = chase.CurrentView == CameraFollow.View.Cockpit;
         if (instruments.activeSelf != visible) instruments.SetActive(visible);
+        if (rig) rig.SetCockpit(visible);
         if (!visible) return;
 
         speed.text = Mathf.RoundToInt(SpeedUnits.Display(car.GetSpeedKmh())).ToString();
@@ -55,6 +61,19 @@ public sealed class CockpitInstruments : MonoBehaviour
             new Vector3(-.161f, 1.215f, .181f), new Vector3(.051f, 1.212f, .1245f),
             new Vector3(-.148f, 1.171f, .1815f), new Vector3(.048f, 1.166f, .1293f)
         };
+        if (car.GetComponent<PrioraCluster>())
+        {
+            mirrorMesh.vertices = new[]
+            {
+                new Vector3(-.088f,1.434f,.24f),new Vector3(.087f,1.434f,.211f),
+                new Vector3(-.088f,1.38f,.24f),new Vector3(.087f,1.38f,.211f)
+            };
+        }
+        if (rig)
+        {
+            mirrorMesh.name = "SR-01 mirror glass";
+            mirrorMesh.vertices = rig.MirrorCorners();
+        }
         mirrorMesh.uv = new[] { new Vector2(1, 1), new Vector2(0, 1), new Vector2(1, 0), new Vector2(0, 0) };
         mirrorMesh.triangles = new[] { 0, 1, 2, 2, 1, 3 };
         mirrorMesh.RecalculateBounds();
@@ -66,7 +85,7 @@ public sealed class CockpitInstruments : MonoBehaviour
 
         var source = new GameObject("Rear-view camera");
         source.transform.SetParent(instruments.transform, false);
-        source.transform.localPosition = new Vector3(0f, 1.10f, -2.56f);
+        source.transform.localPosition = rig ? rig.MirrorAnchor : new Vector3(0f, 1.10f, -2.56f);
         source.transform.localRotation = Quaternion.Euler(3f, 180f, 0f);
         rearCamera = source.AddComponent<Camera>();
         rearCamera.targetTexture = mirrorTexture;
@@ -87,6 +106,13 @@ public sealed class CockpitInstruments : MonoBehaviour
         rect.localPosition = new Vector3(-.330f, .842f, .693f);
         rect.localRotation = Quaternion.Euler(7.35f, 0f, 0f);
         rect.localScale = Vector3.one * .00028f;
+        if (rig) rect.localPosition = rig.ScreenCenter;
+        if (car.GetComponent<PrioraCluster>())
+        {
+            rect.localPosition = new Vector3(-.409f,1.03f,.67f);
+            rect.localRotation = Quaternion.Euler(12,0,0);
+            rect.localScale = Vector3.one * .000245f;
+        }
         rect.sizeDelta = new Vector2(880f, 210f);
         screen.GetComponent<Canvas>().renderMode = RenderMode.WorldSpace;
 
@@ -99,7 +125,34 @@ public sealed class CockpitInstruments : MonoBehaviour
         gear = Label(rect, font, new Vector2(334, 25), new Vector2(156, 108), 94, new Color32(255, 203, 94, 255));
         rpm = Label(rect, font, new Vector2(50, 34), new Vector2(290, 72), 48, white);
         speedUnit=Label(rect, font, new Vector2(-244, -26), new Vector2(190, 36), 29, muted);speedUnit.text = SpeedUnits.Label;
-        Label(rect, font, new Vector2(334, -28), new Vector2(150, 35), 27, muted).text = "GEAR";
+        var gearUnit = Label(rect, font, new Vector2(334, -28), new Vector2(150, 35), 27, muted);
+        gearUnit.text = "GEAR";
+        if (rig)
+        {
+            // Use the full 246 mm display on the SR-01, keeping the RPM bar clear.
+            speed.fontSize = 126;
+            speed.rectTransform.anchoredPosition = new Vector2(-264, 10);
+            gear.fontSize = 126;
+            gear.rectTransform.anchoredPosition = new Vector2(330, 10);
+            rpm.fontSize = 67;
+            rpm.rectTransform.anchoredPosition = new Vector2(42, 26);
+            speedUnit.fontSize = gearUnit.fontSize = 40;
+            speedUnit.rectTransform.anchoredPosition = new Vector2(-264, -61);
+            gearUnit.rectTransform.anchoredPosition = new Vector2(330, -61);
+        }
+        if (car.GetComponent<PrioraCluster>())
+        {
+            speed.fontSize=112;
+            gear.fontSize=110;
+            rpm.fontSize=54;
+            speedUnit.fontSize=35;
+        }
+        var strip = new GameObject("Dashboard lamps", typeof(RectTransform)).GetComponent<RectTransform>();
+        strip.SetParent(rect, false);
+        strip.anchoredPosition = new Vector2(50, -61);
+        strip.sizeDelta = new Vector2(390, 65);
+        DashboardLamps.Build(strip, car);
+
         var rail = Block(rect, new Vector2(-370, 79), new Vector2(740, 12), new Color32(31, 52, 64, 255));
         rpmColor = Block(rail.rectTransform, Vector2.zero, rail.rectTransform.sizeDelta, white);
         rpmFill = rpmColor.rectTransform;

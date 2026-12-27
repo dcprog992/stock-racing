@@ -33,6 +33,34 @@ public sealed class SpeedwayRace : MonoBehaviour
     private int lapLimit = 1;
     private double raceStart;
     private double raceResult;
+    public long RaceSessionId { get; private set; }
+    public int FinalPosition { get; private set; } // 0 for DNF or training
+    public bool PlayerDNF { get; private set; }
+    public int Reward { get; private set; }
+    public int RewardDivisor { get; private set; } = 1;
+    public int ManeuverReward { get; private set; }
+    readonly ManeuverBonus maneuvers = new();
+    internal event Action<ManeuverBonus.Kind, int> ManeuverCompleted;
+    public bool IsTraining => mode == RaceMode.Training;
+    private bool settled;
+    private float stranded;
+    GarageRepairs condition;
+    TrackLimits trackLimits;
+    float nextCheckpoint;
+    internal bool NeedsRepair => condition!=null && condition.Critical!=0;
+    internal bool Outside => trackLimits!=null && trackLimits.Warning;
+    internal bool RecordInvalid => trackLimits!=null && trackLimits.InvalidRecord;
+    internal bool Borrowed {get; private set;}
+    bool saving;
+    void Checkpoint(bool flush)
+    {
+        if(!saving || condition==null)return;
+        if(car)condition.Capture(car);
+        if(flush)PlayerPrefs.Save();
+    }
+    void OnApplicationPause(bool paused){if(paused)Checkpoint(true);}
+    void OnApplicationQuit()=>Checkpoint(true);
+    private int startingRivals;
     private bool crossedStart;
     private Text distanceLabel;
     private Button distanceButton;
@@ -42,7 +70,16 @@ public sealed class SpeedwayRace : MonoBehaviour
     private TrainingGhost ghost;
     private SpeedwayOpponent opponent;
     private bool startCancelled;
-    private string StandardBestKey => $"{gameObject.scene.name}.StandingStart.{lapLimit}.Best";
+    static string BestKey(string scene,int count)=>$"{scene}.StandingStart.{count}.Best";
+    static string ReplayPath(string scene,int count)=>System.IO.Path.Combine(Application.persistentDataPath,$"{scene}.{count}L.standing-start.ghost");
+    static double ReadBest(string scene,int count)
+    {
+        double.TryParse(PlayerPrefs.GetString(BestKey(scene,count)),System.Globalization.NumberStyles.Float,
+            System.Globalization.CultureInfo.InvariantCulture,out double seconds);
+        return seconds>0 && seconds<TimeSpan.MaxValue.TotalSeconds ? seconds : 0;
+    }
+    public static double RecordFor(int count,bool training) => training
+        ? TrainingGhost.SavedTime(ReplayPath(GameFlow.RaceScene,count)) : ReadBest(GameFlow.RaceScene,count);
 
     private enum State { Ready, Staging, Countdown, Driving, Paused, Finished }
     private State state;
@@ -56,32 +93,38 @@ public sealed class SpeedwayRace : MonoBehaviour
     private double bestLap;
     private double lastLap;
 
-    private Text speed, gear, rpm, timing, status, heading, subheading, primaryLabel;
+    private Text status, heading, subheading, primaryLabel;
+    private RaceReadouts instruments;
+    private double fastestLap;
     private Text assist, gearboxMode, lastTime, bestTime;
     private RectTransform throttleFill, brakeFill;
-    private readonly Image[] tachSegments = new Image[34];
-    private readonly Image[] shiftLights = new Image[5];
     private static readonly Color PanelColor = new Color32(16, 19, 24, 237);
     private static readonly Color Recess = new Color32(31, 36, 43, 255);
-    private static readonly Color Red = new Color32(255, 86, 63, 255);
-    private static readonly Color Amber = new Color32(255, 181, 69, 255);
+    private static readonly Color Amber = new Color32(255, 184, 0, 255);
     private Rigidbody body;
     private GameObject menu;
     private Text forgivenessLabel;
+    private RectTransform hudSafe;
     private Text cameraLabel;
     private CameraFollow cameraView;
     private CanvasGroup drivingHud;
     private bool hideHud;
-    private const string ForgivenessKey = "Speedway.ForgiveMistakes";
+
     private Button trainingButton;
     private Button resetButton;
     private Button modeMenuButton;
     private Font font;
-    private Text speedUnitLabel;
     private StartSignal startSignal;
-    private readonly Color ink = new Color32(13, 19, 29, 241);
-    private readonly Color muted = new Color32(162, 177, 199, 255);
-    private readonly Color accent = new Color32(124, 223, 244, 255);
+    private RectTransform gridBanner;
+    private Text gridLabel;
+    private readonly Color ink = new Color32(18, 18, 20, 223);
+    private readonly Color muted = new Color32(195, 199, 205, 255);
+
+    void Awake()
+    {
+        if (car)
+            car.gameObject.AddComponent<SelectedBody>().Fit(car);
+    }
 
     void Start()
     {
@@ -89,10 +132,11 @@ public sealed class SpeedwayRace : MonoBehaviour
         previousPosition = body.position;
 
         cameraView = Camera.main != null ? Camera.main.GetComponent<CameraFollow>() : null;
-        car.ForgiveMistakes = PlayerPrefs.GetInt(ForgivenessKey, 1) != 0;
         car.automaticTransmission=PlayerPrefs.GetInt("Speedway.Mobile.Automatic",1)!=0;
         gameObject.AddComponent<SpeedwayFinishOverlay>();
-        BuildHud();
+        PackTrackSurface.Setup();
+        BuildHud();gameObject.AddComponent<RaceFeedback>();gameObject.AddComponent<DraftSurfaceIndicator>();
+        foreach(var legacy in FindObjectsByType<HUD>(FindObjectsSortMode.None)){legacy.enabled=false;var group=legacy.GetComponent<CanvasGroup>();if(!group)group=legacy.gameObject.AddComponent<CanvasGroup>();group.alpha=0;group.blocksRaycasts=false;}
 
         SetState(State.Ready);
         var requested = restartSettings;
@@ -111,89 +155,47 @@ public sealed class SpeedwayRace : MonoBehaviour
 
     void Update()
     {
-        if (Input.GetKeyDown(KeyCode.I)) hideHud = !hideHud;
-        if (Input.GetKeyDown(KeyCode.Escape) && !GameMenu.EscapeHandled && state != State.Ready)
+        if(Input.GetKeyDown(KeyCode.I))hideHud=!hideHud;
+        if(Input.GetKeyDown(KeyCode.Escape) && !GameMenu.EscapeHandled && state!=State.Ready)
+        {if(state==State.Paused)SetState(beforePause);else{beforePause=state;SetState(State.Paused);}}
+        if(Input.GetKeyDown(KeyCode.Return))PrimaryAction();
+        if(Input.GetKeyDown(KeyCode.Backspace) && state!=State.Ready)Restart();
+        if(state==State.Countdown)
         {
-            if (state == State.Paused) SetState(beforePause);
-            else { beforePause = state; SetState(State.Paused); }
+            if(!IsStaged()){startCancelled=true;SetState(State.Staging);}else countdown-=Time.deltaTime;
+            if(state==State.Countdown && countdown<=0){if(IsInStartArea() && car.DetachedWheelCount==0)StartFromRest();else SetState(State.Staging);}
         }
-
-        if (Input.GetKeyDown(KeyCode.Return)) PrimaryAction();
-        if (Input.GetKeyDown(KeyCode.Backspace) && state != State.Ready) Restart();
-
-        if (state == State.Countdown)
+        startSignal.Show(state==State.Staging && (!GuideOnGrid || IsTraining),state==State.Countdown,countdown,ShowingGreen,state==State.Paused);
+        if (MobileDrivingVisible)
         {
-            if (!IsStaged())
-            {
-                startCancelled = true;
-                SetState(State.Staging);
-            }
-            else countdown -= Time.deltaTime;
-            if (state == State.Countdown && countdown <= 0f)
-            {
-                if (IsInStartArea() && car.DetachedWheelCount == 0) StartFromRest();
-                else SetState(State.Staging);
-            }
+            instruments.Show(Mathf.Clamp(laps+1, 1, lapLimit), lapLimit,
+                opponent ? (FinalPosition > 0 ? FinalPosition : opponent.PlayerPosition) : 0, opponent ? opponent.VehicleCount+1 : 0,
+                RacingActive ? Time.timeAsDouble - lapStart : HasFinished ? lastLap : 0, fastestLap, lastLap);
+            instruments.UpdateCondition(car, RacingActive);
         }
-
-        startSignal.Show(state==State.Staging,state==State.Countdown,countdown,state==State.Driving && Time.time<greenUntil,state==State.Paused);
-
-        speed.text = Mathf.RoundToInt(SpeedUnits.Display(car.GetSpeedKmh())).ToString();
-        speedUnitLabel.text=SpeedUnits.Label;
-        gear.text = car.GetGearLabel();
-        if (cameraView != null)
+        if(state==State.Staging && opponent)
+            gridLabel.text=opponent.GridHint(L10n.English);
+        status.text=state switch
         {
-            cameraLabel.text = cameraView.CurrentView switch
-            {
-                CameraFollow.View.Fixed => "КАМЕРА · ФИКС.",
-                CameraFollow.View.Cockpit => "КАМЕРА · САЛОН",
-                CameraFollow.View.Hood => "КАМЕРА · КАПОТ",
-                _ => "КАМЕРА · ДИНАМИКА"
-            };
-        }
-        float rpmValue = car.GetRPM();
-        rpm.text = Mathf.RoundToInt(rpmValue).ToString("0000") + "  RPM";
-        gearboxMode.text = car.IsAutomatic() ? "AUTO" : "MANUAL";
-        throttleFill.localScale = new Vector3(Mathf.Clamp01(car.GetThrottle()), 1f, 1f);
-        brakeFill.localScale = new Vector3(Mathf.Clamp01(car.GetBrakePressure()), 1f, 1f);
-        float fraction = Mathf.Clamp01(rpmValue / car.maxEngineRPM);
-        for (int i = 0; i < tachSegments.Length; i++)
-        {
-            float step = (i + 1f) / tachSegments.Length;
-            var color = step >= .91f ? Red : step >= .78f ? Amber : accent;
-            tachSegments[i].color = fraction >= step ? color : Recess;
-        }
-        for (int i = 0; i < shiftLights.Length; i++)
-            shiftLights[i].color = fraction > .77f + i * .045f ? (i > 2 ? Red : Amber) : Recess;
-
-        assist.text = car.DetachedWheelCount > 0 ? $"КОЛЁСА {4 - car.DetachedWheelCount}/4" : car.IsRevLimiterActive() ? "LIMITER" : car.IsLaunchStaged() ? "LAUNCH" : car.IsAbsActive() ? "ABS" : car.IsShifting() ? "SHIFT" : car.IsClutchPedalPressed() ? "CLUTCH" : "";
-        assist.color = car.IsAbsActive() ? Amber : accent;
-
-        double elapsed = HasFinished ? lastLap :
-            state == State.Driving || (state == State.Paused && beforePause == State.Driving)
-                ? Time.timeAsDouble - lapStart : 0;
-        timing.text = FormatTime(elapsed);
-        lastTime.text = FormatTime(lastLap);
-        bestTime.text = FormatTime(bestLap);
-        status.text = state switch
-        {
-            State.Staging when opponent != null && !opponent.ReadyToStart => "СОПЕРНИКИ ПОДЪЕЗЖАЮТ К ЛИНИИ",
-            State.Staging => startCancelled ? "ВСТАНЬТЕ ПЕРЕД ЛИНИЕЙ · СТАРТ" :
-                IsStaged() ? "НАЖМИ «СТАРТ» ДЛЯ ОТСЧЁТА" : "ОСТАНОВИСЬ ПЕРЕД ЛИНИЕЙ СТАРТА",
-            State.Countdown => Mathf.CeilToInt(countdown) + "\nГАЗ + РУЧНИК · ЛАУНЧ",
-            State.Finished => "ФИНИШ",
-            State.Driving when Time.time < greenUntil => "СТАРТ",
-            State.Driving => $"КРУГ {laps + 1} / {lapLimit}   ·   СЕКТОР {Mathf.Max(1, nextGate)} / {gates.Length}",
-            _ => ""
+            State.Staging when opponent=>"",
+            State.Staging=>IsStaged()?"СТАРТ":"К ЛИНИИ",
+            State.Countdown=>"",
+            State.Finished=>PlayerDNF ? HudLayout.T("СХОД","DNF") : "ФИНИШ",
+            State.Driving when Time.time<greenUntil=>"СТАРТ",
+            State.Driving when Outside=>HudLayout.T("ВНЕ ТРАССЫ  /  БЕЗ РЕКОРДА","OFF TRACK  /  NO RECORD"),
+            _=>""
         };
     }
 
     void LateUpdate()
     {
+        if(hudSafe && Screen.width>0 && Screen.height>0)
+        {var area=Screen.safeArea;hudSafe.anchorMin=new Vector2(area.xMin/Screen.width,area.yMin/Screen.height);hudSafe.anchorMax=new Vector2(area.xMax/Screen.width,area.yMax/Screen.height);}
         bool cockpit = cameraView != null && cameraView.CurrentView == CameraFollow.View.Cockpit;
-        bool hidden = hideHud || cockpit || !GameplayVisible;
-        drivingHud.alpha = hidden ? 0f : 1f;
-        status.enabled = GameplayVisible && (!hidden || state == State.Staging || state == State.Countdown || Time.time < greenUntil);
+        bool hidden = hideHud || cockpit || !MobileDrivingVisible;
+        drivingHud.alpha = hidden || PlayerDNF ? 0f : 1f;
+        if (!hidden) instruments.Arrange(!car.automaticTransmission, MobileWaitingForStart);
+        status.enabled = MobileDrivingVisible && (!hidden || state == State.Staging || state == State.Countdown || Time.time < greenUntil || Outside);
         if (state == State.Driving)
             ghost?.UpdateVisual((float)(Time.timeAsDouble - raceStart));
     }
@@ -206,6 +208,7 @@ public sealed class SpeedwayRace : MonoBehaviour
     {
         if (gates == null || gates.Length < 2) return false;
 
+        if(opponent)return opponent.PlayerInSlot;
         Gate start = gates[0];
         Vector3 offset = body.position - start.position;
         float distance = Vector3.Dot(offset, start.forward);
@@ -217,14 +220,34 @@ public sealed class SpeedwayRace : MonoBehaviour
 
     void StartFromRest()
     {
+        if(!IsStaged()){SetState(State.Staging);return;}
         body.linearVelocity = Vector3.zero;
         body.angularVelocity = Vector3.zero;
         previousPosition = body.position;
-        raceStart = lapStart = Time.timeAsDouble;
+        // Финиш считается по Time.fixedTimeAsDouble (FixedUpdate), старт — по той же шкале: без случайных ±20 мс.
+        fastestLap = lastLap = 0;
+        raceStart = lapStart = Time.fixedTimeAsDouble;
         greenUntil = Time.time + 1f;
         ghost?.BeginRace(body.position, body.rotation);
+        if (mode == RaceMode.Standard)
+        {
+            startingRivals = opponent.VehicleCount;
+            RaceSessionId = PlayerWallet.BeginRace();
+            saving=condition!=null;
+            nextCheckpoint=0;
+            maneuvers.RegisterRivals(FindObjectsByType<CarController>());
+            if (car.PackEffects) car.PackEffects.Initiated += RecordManeuver;
+        }
         opponent?.BeginRace(lapLimit);
         SetState(State.Driving);
+    }
+
+    void RecordManeuver(ManeuverBonus.Kind kind)
+    {
+        if (state != State.Driving || mode != RaceMode.Standard || !crossedStart || trackLimits.OffTrack ||
+            settled || RaceSessionId <= 0 || laps >= lapLimit) return;
+        int points = maneuvers.TryAward(kind, laps);
+        ManeuverCompleted?.Invoke(kind, points);
     }
 
     void FixedUpdate()
@@ -232,6 +255,22 @@ public sealed class SpeedwayRace : MonoBehaviour
         Vector3 position = body.position;
         if (state == State.Driving)
         {
+            trackLimits.Step(car,body,Time.fixedDeltaTime);
+            if(saving && Time.fixedTime>=nextCheckpoint)
+            {
+                nextCheckpoint=Time.fixedTime+.25f;
+                Checkpoint(false);
+            }
+            if (crossedStart && mode == RaceMode.Standard)
+            {
+                if (maneuvers.HeldDraft(trackLimits.OffTrack ? null : car.Aerodynamics, Time.fixedDeltaTime))
+                    RecordManeuver(ManeuverBonus.Kind.Draft);
+                if (maneuvers.CleanPass(car))
+                {
+                    RecordManeuver(ManeuverBonus.Kind.NearMiss);
+                    car.PackEffects?.FlybyShake();
+                }
+            }
             double now = Time.fixedTimeAsDouble;
             if (gates[nextGate].Crossed(previousPosition, position))
             {
@@ -240,6 +279,7 @@ public sealed class SpeedwayRace : MonoBehaviour
                     if (crossedStart)
                     {
                         lastLap = now - lapStart;
+                        if (fastestLap <= 0 || lastLap < fastestLap) fastestLap = lastLap;
                         lapStart = now;
                         laps++;
                         if (laps == lapLimit)
@@ -252,39 +292,110 @@ public sealed class SpeedwayRace : MonoBehaviour
                 }
                 nextGate = (nextGate + 1) % gates.Length;
             }
+            // The finish line wins over a wreck in the same physics tick.
+            if (mode == RaceMode.Standard && Wrecked())
+            {
+                Retire();
+                return;
+            }
             ghost?.Record((float)(now - raceStart), position, body.rotation);
         }
         previousPosition = position;
     }
 
+    bool Wrecked()
+    {
+        var damage = car.Damage;
+        if (car.DetachedWheelCount > 0 ||
+            (damage && (damage.GearboxWear >= 1f || damage.EngineHealth <= 0f || (damage.Burning && damage.EngineHealth < .08f)))) return true;
+        bool flipped = car.transform.up.y < .2f;
+        // A damaged but driveable car should not retire for simply waiting at green.
+        bool damaged = crossedStart && damage && damage.Severity > .34f;
+        stranded = (flipped || damaged) && body.linearVelocity.sqrMagnitude < 1f
+            ? stranded + Time.fixedDeltaTime : 0;
+        return stranded >= (flipped ? 4f : 10f);
+    }
+
+    // Explicit withdrawal after the first checkpoint. Pause/retry/exit alone are not DNFs.
+    public bool CanRetire => !settled && mode == RaceMode.Standard && state == State.Paused &&
+        beforePause == State.Driving && crossedStart && (laps > 0 || nextGate != 1);
+    public void RetireFromPause()
+    {
+        if (CanRetire) Retire();
+    }
+
+    void Retire()
+    {
+        if (settled || mode != RaceMode.Standard || (state != State.Driving && !CanRetire)) return;
+        SettleRace(true);
+        SetState(State.Finished);
+    }
+
+    void SettleRace(bool dnf)
+    {
+        if (settled || mode != RaceMode.Standard) return;
+        Checkpoint(true);
+        saving=false;
+        settled = true;
+        PlayerDNF = dnf;
+        FinalPosition = dnf ? 0 : RaceRewards.PlaceAtFinish(opponent.GetResults(), (float)raceResult);
+        int gross = RaceRewards.Calculate(laps, startingRivals, selectedDifficulty, FinalPosition, dnf);
+        int bonus = gross > 0 ? maneuvers.Gross(dnf) : 0;
+        Reward = PlayerWallet.Settle(RaceSessionId, gross + bonus, out int divisor,
+            DriverRank.ForFinish(laps, FinalPosition));
+        RewardDivisor = divisor;
+        // Attribute only the extra SR credited after wallet rounding, caps and any daily reduction.
+        int basePayout = Math.Max(1, (gross + divisor / 2) / divisor);
+        ManeuverReward = Math.Max(0, Reward - basePayout);
+    }
+
     void FinishRun(double now)
     {
+        if (state != State.Driving || settled) return;
         raceResult = now - raceStart;
         if (ghost != null)
         {
-            if (ghost.FinishRace((float)raceResult, body.position, body.rotation))
+            if (!RecordInvalid && ghost.FinishRace((float)raceResult, body.position, body.rotation))
                 bestLap = ghost.BestTime;
             ghost.HideVisual();
         }
-        else if (bestLap <= 0 || raceResult < bestLap)
+        else if (!RecordInvalid && (bestLap <= 0 || raceResult < bestLap))
         {
             bestLap = raceResult;
-            PlayerPrefs.SetString(StandardBestKey, bestLap.ToString("R", System.Globalization.CultureInfo.InvariantCulture));
+            PlayerPrefs.SetString(BestKey(gameObject.scene.name,lapLimit), bestLap.ToString("R", System.Globalization.CultureInfo.InvariantCulture));
             PlayerPrefs.Save();
         }
 
+        if (mode == RaceMode.Standard) SettleRace(false);
         SetState(State.Finished);
     }
 
 
     public bool GameplayVisible => state==State.Staging || state==State.Countdown || state==State.Driving || state==State.Finished;
+    public bool FeedbackVisible => !hideHud && RacingActive;
+    public bool IsStaging => state == State.Staging;
+    internal bool GuideOnGrid { get; set; }
+    bool guideHold;
+    internal void HoldForGuide(bool hold)
+    {
+        if (guideHold == hold || IsPaused || GameFlow.Loading) return;
+        guideHold = hold;
+        Time.timeScale = hold ? 0f : 1f;
+        AudioListener.pause = hold;
+    }
+    internal bool ShowingGreen => state == State.Driving && Time.time < greenUntil;
+    public bool HudHidden => hideHud;
+    public bool HudVisible => drivingHud && drivingHud.alpha>.01f;
+    public bool RacingActive => state==State.Driving;
+    public bool PlayerCrossedStart => crossedStart;
+    public int LapLimit => lapLimit;
     public bool IsReady => state==State.Ready;
     public bool HasFinished => state==State.Finished || (state==State.Paused && beforePause==State.Finished);
     public double PlayerFinishTime=>raceResult;
     public int CompletedPlayerLaps=>laps;
     public bool IsFinished => state==State.Finished;
     public bool IsPaused => state==State.Paused;
-    public string SessionDescription => (mode==RaceMode.Training?"ТРЕНИРОВКА С ПРИЗРАКОМ":"ОБЫЧНЫЙ ЗАЕЗД")+"   /   "+(lapLimit==1?"1 КРУГ":"3 КРУГА")+(mode==RaceMode.Standard?" / "+RaceDifficulty.Name(selectedDifficulty):"");
+    public string SessionDescription => (mode==RaceMode.Training?"ТРЕНИРОВКА С ПРИЗРАКОМ":"ОБЫЧНЫЙ ЗАЕЗД")+"   /   "+(lapLimit+" "+(lapLimit==1?"КРУГ":lapLimit<=4?"КРУГА":"КРУГОВ"))+(mode==RaceMode.Standard?" / "+RaceDifficulty.Name(selectedDifficulty):"");
     public string ResultTime => FormatTime(raceResult);
     public string BestTime => FormatTime(bestLap);
     public void ResumeRace(){if(state==State.Paused)SetState(beforePause);}
@@ -293,7 +404,7 @@ public sealed class SpeedwayRace : MonoBehaviour
 
     void PrimaryAction()
     {
-        if (state == State.Staging && IsStaged()) BeginCountdown();
+        if (CanStart) BeginCountdown();
         else if (state == State.Paused) SetState(beforePause);
     }
 
@@ -302,21 +413,37 @@ public sealed class SpeedwayRace : MonoBehaviour
         if (state != State.Ready) return;
 
         mode = selected;selectedDifficulty=RaceDifficulty.Current;
+        trackLimits=new TrackLimits(gameObject.scene.name);
+        Borrowed=selected==RaceMode.Standard && GameFlow.Loaner && GarageRepairs.LoanerAvailable();
+        GameFlow.Loaner=false;
+        if(selected==RaceMode.Standard && !Borrowed)
+        {
+            condition=GarageRepairs.Read(DriverGarage.Selected);
+            if(NeedsRepair){ReturnToShop();return;}
+        }
         if (mode == RaceMode.Training)
         {
-            string replayPath = System.IO.Path.Combine(Application.persistentDataPath,
-                $"{gameObject.scene.name}.{lapLimit}L.standing-start.ghost");
+            var missing=GarageRepairs.Read(DriverGarage.Selected).Missing;
+            if(missing!=CrashPanels.Part.None)PlayerDamage().LoadPanels(missing,training:true);
+            string replayPath = ReplayPath(gameObject.scene.name,lapLimit);
             ghost = new TrainingGhost(car, replayPath);
             bestLap = ghost.BestTime;
         }
-        else double.TryParse(PlayerPrefs.GetString(StandardBestKey),
-            System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out bestLap);
+        else bestLap=ReadBest(gameObject.scene.name,lapLimit);
         if (mode == RaceMode.Standard)
         {
             opponent = gameObject.AddComponent<SpeedwayOpponent>();
             opponent.Initialize(car, gates[0], opponentStart);
+            if(condition!=null)PlayerDamage().LoadCondition(condition);
+            previousPosition=body.position;
         }
         SetState(State.Staging);
+    }
+
+    VehicleDamage PlayerDamage()
+    {
+        var damage=car.GetComponent<VehicleDamage>();
+        return damage?damage:car.gameObject.AddComponent<VehicleDamage>();
     }
 
     void BeginCountdown()
@@ -326,8 +453,18 @@ public sealed class SpeedwayRace : MonoBehaviour
         SetState(State.Countdown);
     }
 
+    void ReturnToShop()
+    {
+        restartSettings=null;
+        GameFlow.OpenRepairs=true;
+        GameFlow.Home(FindAnyObjectByType<GameMenu>());
+    }
+
     void Restart()
     {
+        if(GameFlow.Loading)return;
+        Checkpoint(true);
+        if(NeedsRepair || Borrowed){ReturnToShop();return;}
         restartSettings = (mode, lapLimit);
         LoadRaceScene();
     }
@@ -338,7 +475,8 @@ public sealed class SpeedwayRace : MonoBehaviour
         SceneManager.LoadScene(gameObject.scene.name);
     }
 
-    public bool MobileDrivingVisible => state==State.Staging || state==State.Countdown || state==State.Driving || state==State.Finished;
+    public bool MobileDrivingVisible => GameplayVisible && !IsFinished;
+    public bool CanStart => state==State.Staging && IsStaged();
     public bool MobileWaitingForStart => state==State.Staging || state==State.Countdown;
     public void MobilePrimaryAction()=>PrimaryAction();
     public void MobilePause()
@@ -349,15 +487,22 @@ public sealed class SpeedwayRace : MonoBehaviour
 
     void OnDestroy()
     {
+        if (car && car.PackEffects) car.PackEffects.Initiated -= RecordManeuver;
+        Checkpoint(true);
         ghost?.Dispose();
-        if (state == State.Paused) Time.timeScale = 1f;
+        if (state == State.Paused || guideHold) { Time.timeScale = 1f; AudioListener.pause=false; }
     }
 
     void SetState(State next)
     {
+        if(next==State.Paused)Checkpoint(true);
+        guideHold=false;
         state = next;
+        bool positioning=state==State.Staging && opponent;
+        gridBanner.gameObject.SetActive(positioning);
         Time.timeScale = state == State.Paused ? 0f : 1f;
-        car.SetRaceControls(GameplayVisible);
+        if (state == State.Finished) {MobileDriveInput.Reset();car.InfieldGrip=1;}
+        car.SetRaceControls(MobileDrivingVisible);
         car.SetLaunchStaged(false);
 
         AudioListener.pause=state==State.Paused;
@@ -365,7 +510,7 @@ public sealed class SpeedwayRace : MonoBehaviour
         if(front){if(GameplayVisible)front.Hide();else front.ShowRace();}
     }
 
-    static string FormatTime(double seconds)
+    public static string FormatTime(double seconds)
     {
         if (seconds <= 0) return "--:--.---";
         var time = TimeSpan.FromSeconds(seconds);
@@ -374,87 +519,38 @@ public sealed class SpeedwayRace : MonoBehaviour
 
     void BuildHud()
     {
-        font = Resources.GetBuiltinResource<Font>("LegacyRuntime.ttf");
-        var root = new GameObject("Race HUD", typeof(RectTransform), typeof(Canvas),
-            typeof(CanvasScaler), typeof(GraphicRaycaster));
-        root.transform.SetParent(transform, false);
-        root.GetComponent<Canvas>().renderMode = RenderMode.ScreenSpaceOverlay;
-        root.GetComponent<Canvas>().sortingOrder = 10;
-        var scaler = root.GetComponent<CanvasScaler>();
-        scaler.uiScaleMode = CanvasScaler.ScaleMode.ScaleWithScreenSize;
-        scaler.referenceResolution = new Vector2(1600, 900);
-        scaler.matchWidthOrHeight = 0.5f;
-
-        var readouts = new GameObject("Driving readouts", typeof(RectTransform), typeof(CanvasGroup));
-        var readoutRect = (RectTransform)readouts.transform;
-        readoutRect.SetParent(root.transform, false);
-        readoutRect.anchorMin = Vector2.zero;
-        readoutRect.anchorMax = Vector2.one;
-        readoutRect.offsetMin = readoutRect.offsetMax = Vector2.zero;
-        drivingHud = readouts.GetComponent<CanvasGroup>();
-        drivingHud.blocksRaycasts = false;
-        drivingHud.interactable = false;
-
-        var topLeft = new Vector2(0, 1);
-        var bottomRight = new Vector2(1, 0);
-        var dash = Panel(readoutRect, "Instrument cluster", bottomRight, new Vector2(-30, 29), new Vector2(470, 220), PanelColor);
-        Panel(dash, "Top trim", topLeft, Vector2.zero, new Vector2(470, 3), Red);
-        Panel(dash, "Gear background", topLeft, new Vector2(344, -93), new Vector2(104, 107), Recess);
-        Label(dash, "ПЕРЕДАЧА", 13, muted, topLeft, new Vector2(355, -102), new Vector2(89, 19));
-        gear = Label(dash, "1", 56, Color.white, topLeft, new Vector2(351, -112), new Vector2(90, 74));
-        gear.horizontalOverflow = HorizontalWrapMode.Overflow;
-        gear.verticalOverflow = VerticalWrapMode.Overflow;
-        gear.alignment = TextAnchor.MiddleCenter;
-        gearboxMode = Label(dash, "", 13, accent, topLeft, new Vector2(352, -181), new Vector2(90, 17));
-        gearboxMode.alignment = TextAnchor.MiddleCenter;
-        speed = Label(dash, "0", 64, Color.white, topLeft, new Vector2(22, -89), new Vector2(192, 79));
-        speed.horizontalOverflow = HorizontalWrapMode.Overflow;
-        speed.verticalOverflow = VerticalWrapMode.Overflow;
-        speedUnitLabel=Label(dash, "КМ/Ч", 14, muted, topLeft, new Vector2(215, -135), new Vector2(70, 21));
-        rpm = Label(dash, "", 15, muted, topLeft, new Vector2(22, -13), new Vector2(120, 19));
-        assist = Label(dash, "", 14, accent, topLeft, new Vector2(350, -13), new Vector2(98, 19));
-        assist.alignment = TextAnchor.UpperRight;
-        for (int i = 0; i < shiftLights.Length; i++)
-            shiftLights[i] = Panel(dash, "Shift light", topLeft, new Vector2(175 + 25 * i, -16), new Vector2(18, 8), Recess).GetComponent<Image>();
-        for (int i = 0; i < tachSegments.Length; i++)
-        {
-            float height = Mathf.Lerp(13, 27, i / 33f);
-            var segment = Panel(dash, "RPM segment", topLeft, new Vector2(22 + 12.55f * i, -62 + height), new Vector2(9, height), Recess);
-            tachSegments[i] = segment.GetComponent<Image>();
+        font=Resources.Load<Font>("ExoSemi");
+        var root=new GameObject("Race HUD",typeof(RectTransform),typeof(Canvas),typeof(CanvasScaler));root.transform.SetParent(transform,false);
+        root.GetComponent<Canvas>().renderMode=RenderMode.ScreenSpaceOverlay;root.GetComponent<Canvas>().sortingOrder=10;
+        var scaler=root.GetComponent<CanvasScaler>();scaler.uiScaleMode=CanvasScaler.ScaleMode.ScaleWithScreenSize;scaler.referenceResolution=new Vector2(1600,900);scaler.matchWidthOrHeight=1;
+        hudSafe=new GameObject("Safe area",typeof(RectTransform)).GetComponent<RectTransform>();hudSafe.SetParent(root.transform,false);
+        hudSafe.anchorMin=Vector2.zero;hudSafe.anchorMax=Vector2.one;hudSafe.offsetMin=hudSafe.offsetMax=Vector2.zero;
+        var readout=new GameObject("Readouts",typeof(RectTransform),typeof(CanvasGroup));var rect=readout.GetComponent<RectTransform>();rect.SetParent(hudSafe,false);rect.anchorMin=Vector2.zero;rect.anchorMax=Vector2.one;rect.offsetMin=rect.offsetMax=Vector2.zero;
+        drivingHud=readout.GetComponent<CanvasGroup>();drivingHud.blocksRaycasts=false;drivingHud.interactable=false;
+        var bold=Resources.Load<Font>("ExoHeavy");
+        instruments = new RaceReadouts(rect, this);
+        var gridSlot=HudLayout.GridSlot(hudSafe);
+        gridBanner=Panel(gridSlot,"Grid position",new Vector2(.5f,1),Vector2.zero,new Vector2(462,60),ink);
+        Frame(gridBanner);
+        gridLabel=Label(gridBanner,"",26,Amber,new Vector2(.5f,.5f),Vector2.zero,gridBanner.sizeDelta);
+        gridLabel.alignment=TextAnchor.MiddleCenter;
+        gridLabel.font=bold;
+        startSignal=new GameObject("Start lights").AddComponent<StartSignal>();startSignal.Build(HudLayout.LightsSlot(hudSafe));
+        status=Label(gridSlot,"",28,Color.white,new Vector2(.5f,1),new Vector2(0,-52),new Vector2(450,45));status.alignment=TextAnchor.MiddleCenter;
+        foreach(var text in gridSlot.GetComponentsInChildren<Text>()){
+            text.horizontalOverflow=HorizontalWrapMode.Overflow;
+            text.verticalOverflow=VerticalWrapMode.Overflow;
+            text.gameObject.AddComponent<Shadow>().effectDistance=new Vector2(1,-2);
         }
-        for (int i = 0; i <= 8; i++)
+        void Frame(RectTransform rect)
         {
-            float x = 22 + 424 * i * 1000f / car.maxEngineRPM;
-            Panel(dash, "RPM tick", topLeft, new Vector2(x, -65), new Vector2(1, 6), muted);
-            Label(dash, i.ToString(), 12, muted, topLeft, new Vector2(x - 2, -74), new Vector2(15, 15));
+            rect.GetComponent<Image>().enabled=false;
+            var frame=new GameObject("Instrument glass",typeof(RectTransform),typeof(GridGraphic)).GetComponent<GridGraphic>();
+            var rt=frame.rectTransform;rt.SetParent(rect,false);
+            rt.anchorMin=Vector2.zero;rt.anchorMax=Vector2.one;rt.offsetMin=rt.offsetMax=Vector2.zero;
+            frame.color=ink;frame.upper=new Color32(33,34,38,227);frame.outline=new Color(1,1,1,.21f);
+            frame.stroke=1.5f;frame.radius=11;frame.raycastTarget=false;
         }
-        Panel(dash, "Divider", topLeft, new Vector2(22, -165), new Vector2(300, 1), Recess);
-        throttleFill = Pedal(dash, "ГАЗ", 22, accent);
-        brakeFill = Pedal(dash, "ТОРМОЗ", 178, Red);
-
-        var timer = Panel(readoutRect, "Timing tower", topLeft, new Vector2(30, -29), new Vector2(319, 166), PanelColor);
-        Panel(timer, "Timing accent", topLeft, Vector2.zero, new Vector2(4, 166), Red);
-        Label(timer, "ТЕКУЩИЙ КРУГ", 15, muted, topLeft, new Vector2(18, -12), new Vector2(280, 24));
-        timing = Label(timer, "", 36, Color.white, topLeft, new Vector2(18, -34), new Vector2(282, 43));
-        Panel(timer, "Timing divider", topLeft, new Vector2(18, -86), new Vector2(282, 1), Recess);
-        Label(timer, "ПОСЛЕДНИЙ", 14, muted, topLeft, new Vector2(18, -99), new Vector2(140, 20));
-        Label(timer, "РЕКОРД ЗАЕЗДА", 14, muted, topLeft, new Vector2(171, -99), new Vector2(130, 20));
-        lastTime = Label(timer, "", 21, Color.white, topLeft, new Vector2(18, -121), new Vector2(145, 26));
-        bestTime = Label(timer, "", 21, accent, topLeft, new Vector2(171, -121), new Vector2(130, 26));
-        startSignal=new GameObject("Start lights").AddComponent<StartSignal>();startSignal.Build(root.transform);
-        status = Label(root.transform, "", 23, Color.white, new Vector2(.5f, 1), new Vector2(0, -34), new Vector2(450, 67));
-        status.alignment = TextAnchor.MiddleCenter;
-        cameraLabel = Label(readoutRect, "", 15, Color.white, new Vector2(1, 1), new Vector2(-30, -30), new Vector2(233, 24));
-        cameraLabel.alignment = TextAnchor.UpperRight;
-        cameraLabel.gameObject.AddComponent<Outline>().effectColor = Color.black;
-        status.gameObject.AddComponent<Outline>().effectColor = Color.black;
-
-        dash.localScale=Vector3.one*.78f;
-        dash.anchorMin=dash.anchorMax=dash.pivot=new Vector2(1,1);
-        dash.anchoredPosition=new Vector2(-35,-125);
-        rpm.fontSize=22;rpm.horizontalOverflow=HorizontalWrapMode.Overflow;rpm.rectTransform.sizeDelta=new Vector2(160,30);
-        timer.localScale=Vector3.one*.75f;
-        cameraLabel.gameObject.SetActive(false);
     }
 
     RectTransform Pedal(Transform parent, string caption, float x, Color color)
@@ -504,7 +600,10 @@ public sealed class SpeedwayRace : MonoBehaviour
         text.color = color;
         text.alignment = TextAnchor.UpperLeft;
         text.raycastTarget = false;
-        text.text = value;
+        text.text = value;text.gameObject.AddComponent<LocalizedText>();
         return text;
     }
 }
+
+
+

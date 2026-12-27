@@ -45,7 +45,8 @@ public sealed class MobileGraphics:MonoBehaviour
     void BatchBody(CarController car)
     {
         // The player's detailed interior uses independently animated model parts.
-        if(!car.IsExternallyDriven)return;
+        // SR-01 is already batched per LOD. Combining levels would draw both bodies together.
+        if(!car.IsExternallyDriven || car.GetComponentInChildren<SR01Rig>())return;
         var moving=new List<Transform>(car.wheelMeshes);
         foreach(var wheel in car.GetComponentsInChildren<SteeringWheelVisual>(true))moving.Add(wheel.transform);
         var groups=new Dictionary<Material,List<CombineInstance>>();
